@@ -2483,6 +2483,14 @@ local RunService = game:GetService("RunService")
 local aimTab = tabs[1]
 local Aim = {}
 local keyMode, aimKey
+local hasMouseMoveRel = type(mousemoverel) == "function"
+local hasMouse1Click = type(mouse1click) == "function"
+if not hasMouseMoveRel then
+warn("[Neverlose] mousemoverel is not available on this executor -- aimbot can find targets but can't move your cursor.")
+end
+if not hasMouse1Click then
+warn("[Neverlose] mouse1click is not available on this executor -- triggerbot can't fire.")
+end
 local aimbot = aimTab:AddSection("Aimbot", "Left")
 aimbot:AddToggle("Enabled", { Default = false, Flag = "aimEnabled" })
 if not IS_TOUCH then
@@ -2495,7 +2503,11 @@ end)
 end
 aimbot:AddSelector("Aim part", { Options = { "Head", "Body" }, Default = "Head", Flag = "aimPart" })
 aimbot:AddSlider("Smoothness", { Min = 0, Max = 100, Default = 25, Flag = "aimSmooth" })
-aimbot:AddNote("0 snaps straight onto the target. Higher is slower and looks more natural.")
+aimbot:AddNote("0 snaps straight onto the target. Higher is slower. Moves your real cursor toward the target (mousemoverel) instead of snapping the camera directly.")
+local triggerBot = aimTab:AddSection("TriggerBot", "Left")
+triggerBot:AddToggle("Enabled", { Default = false, Flag = "triggerEnabled" })
+triggerBot:AddSlider("Shot delay", { Min = 0, Max = 500, Default = 0, Step = 10, Suffix = " ms", Flag = "triggerDelay" })
+triggerBot:AddNote("Fires the instant your crosshair (screen centre) lands on a living enemy -- independent of the aimbot toggle. Same Team check as the aimbot below.")
 local targeting = aimTab:AddSection("Targeting", "Right")
 targeting:AddTextBox("Aimbot Targeting", { Placeholder = "Player name (empty = anyone)", Flag = "aimTarget" })
 targeting:AddToggle("Team check", { Default = true, Flag = "aimTeam" })
@@ -2520,7 +2532,7 @@ targeting:AddNote("Close only aims at players nearer than the limit, Far only at
 local fov = aimTab:AddSection("FOV", "Right")
 fov:AddSlider("FOV", { Min = 20, Max = 500, Default = 120, Step = 5, Suffix = " px", Flag = "aimFov" })
 fov:AddToggle("Show FOV circle", { Default = false, Flag = "aimShowFov" })
-fov:AddNote("The FOV circle is the area around the centre of your screen that is checked for targets. A smaller circle only considers targets close to your crosshair. A larger circle considers targets farther away.")
+fov:AddNote("The FOV circle now follows your mouse cursor, not the screen centre -- the aimbot assists toward whichever enemy is closest to your cursor within it.")
 local fovGui = new("ScreenGui", {
 Name = "NeverloseFov",
 ResetOnSpawn = false,
@@ -2547,39 +2559,46 @@ return aimKey:IsDown()
 end
 return true
 end
+-- Shared by the aimbot (needs a character) and the triggerbot (needs a model hit by
+-- a raycast) -- both resolve owner/team/name/alive through the same Chars system.
+local function isValidEnemy(character, flags)
+if not character then
+return false
+end
+local owner = Chars.Owner(character)
+local sameTeam = flags.aimTeam and Chars.SameTeam(owner, character)
+local want = string.lower(trim(flags.aimTarget or ""))
+local nameOk = want == "" or string.find(string.lower(character.Name), want, 1, true) ~= nil
+or (owner ~= nil and (string.find(string.lower(owner.Name), want, 1, true) ~= nil
+or string.find(string.lower(owner.DisplayName or ""), want, 1, true) ~= nil))
+return not sameTeam and nameOk and Chars.IsAlive(character, owner)
+end
+local function getAimPart(character, flags)
+if flags.aimPart == "Body" then
+return character:FindFirstChild("UpperTorso") or character:FindFirstChild("Torso") or character:FindFirstChild("HumanoidRootPart")
+end
+return character:FindFirstChild("Head")
+end
 function Aim.GetTarget()
 local camera = workspace.CurrentCamera
 if not camera then
 return nil
 end
 local flags = Window.Flags
-local size = camera.ViewportSize
-local cx, cy = size.X / 2, size.Y / 2
 local radius = flags.aimFov or 120
-local want = string.lower(trim(flags.aimTarget or ""))
 local range, limit = flags.aimRange or "Any", flags.aimDistance or 150
 local origin = camera.CFrame.Position
+local mousePos = UserInputService:GetMouseLocation()
 local best, bestDist
 for _, character in ipairs(Chars.List()) do
-local owner = Chars.Owner(character)
-local sameTeam = flags.aimTeam and Chars.SameTeam(owner, character)
-local nameOk = want == "" or string.find(string.lower(character.Name), want, 1, true) ~= nil
-or (owner ~= nil and (string.find(string.lower(owner.Name), want, 1, true) ~= nil
-or string.find(string.lower(owner.DisplayName or ""), want, 1, true) ~= nil))
-if not sameTeam and nameOk and Chars.IsAlive(character, owner) then
-local part
-if flags.aimPart == "Body" then
-part = character:FindFirstChild("UpperTorso") or character:FindFirstChild("Torso") or character:FindFirstChild("HumanoidRootPart")
-else
-part = character:FindFirstChild("Head")
-end
+if isValidEnemy(character, flags) then
+local part = getAimPart(character, flags)
 if part then
 local point, onScreen = camera:WorldToViewportPoint(part.Position)
 local studs = (part.Position - origin).Magnitude
 local rangeOk = range == "Any" or (range == "Close" and studs <= limit) or (range == "Far" and studs > limit)
 if onScreen and rangeOk then
-local dx, dy = point.X - cx, point.Y - cy
-local dist = math.sqrt(dx * dx + dy * dy)
+local dist = (Vector2.new(point.X, point.Y) - mousePos).Magnitude
 if dist <= radius and (not bestDist or dist < bestDist) then
 best, bestDist = part, dist
 end
@@ -2589,15 +2608,20 @@ end
 end
 return best
 end
-function Aim.Step(dt)
+function Aim.Step()
 local flags = Window.Flags
 local radius = flags.aimFov or 120
-fovCircle.Visible = flags.aimShowFov == true
+if flags.aimShowFov then
+fovCircle.Position = UDim2.fromOffset(UserInputService:GetMouseLocation().X, UserInputService:GetMouseLocation().Y)
+fovCircle.Visible = true
+else
+fovCircle.Visible = false
+end
 if fovCircle.Visible and fovCircle.Size.X.Offset ~= radius * 2 then
 fovCircle.Size = UDim2.fromOffset(radius * 2, radius * 2)
 fovCorner.CornerRadius = UDim.new(0, radius)
 end
-if not Aim.IsActive() then
+if not Aim.IsActive() or not hasMouseMoveRel then
 return
 end
 local part = Aim.GetTarget()
@@ -2605,10 +2629,43 @@ if not part then
 return
 end
 local camera = workspace.CurrentCamera
-local keep = ((flags.aimSmooth or 0) / 100) * 0.98
-local alpha = 1 - keep ^ (math.min(dt or 1 / 60, 0.1) * 60)
-camera.CFrame = camera.CFrame:Lerp(CFrame.lookAt(camera.CFrame.Position, part.Position), alpha)
+if not camera then
+return
 end
+local mousePos = UserInputService:GetMouseLocation()
+local targetPoint = camera:WorldToViewportPoint(part.Position)
+-- Smoothness: 0 -> divisor 1 (the full delta, i.e. an instant snap to the target),
+-- 100 -> divisor 10 (a tenth of the delta per frame, a slow drift). Same slider,
+-- same "0 snaps, higher is slower" meaning as before, just applied as a real
+-- relative mouse move instead of a direct camera-CFrame rotation.
+local divisor = 1 + ((flags.aimSmooth or 0) / 100) * 9
+mousemoverel((targetPoint.X - mousePos.X) / divisor, (targetPoint.Y - mousePos.Y) / divisor)
+end
+task.spawn(function()
+while task.wait(0.01) do
+local flags = Window.Flags
+local localCharacter = LocalPlayer.Character
+if flags.triggerEnabled and hasMouse1Click and localCharacter and Chars.IsAlive(localCharacter, LocalPlayer) then
+local camera = workspace.CurrentCamera
+if camera then
+local size = camera.ViewportSize
+local ray = camera:ViewportPointToRay(size.X / 2, size.Y / 2)
+local raycastParams = RaycastParams.new()
+raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+raycastParams.FilterDescendantsInstances = { camera, localCharacter }
+local result = workspace:Raycast(ray.Origin, ray.Direction * 1000, raycastParams)
+local model = result and result.Instance and result.Instance:FindFirstAncestorOfClass("Model")
+if model and isValidEnemy(model, flags) then
+if (flags.triggerDelay or 0) > 0 then
+task.wait(flags.triggerDelay / 1000)
+end
+mouse1click()
+task.wait(0.05)
+end
+end
+end
+end
+end)
 Window.Aim = Aim
 local espTab = tabs[2]
 local ESP = {}
